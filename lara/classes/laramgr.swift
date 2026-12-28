@@ -578,8 +578,12 @@ final class laramgr: ObservableObject {
             // user-page fake mbuf (#94). On MTE hardware the ANE backend is
             // released after carrier setup, so a closed carrier could not be
             // recreated on foreground; keep it active there.
-            if ds_mte_carrier_only() != 0 {
-                print("[lifecycle] suspendForBackground: MTE carrier-only mode; keeping socket carrier active")
+            if ds_mte_carrier_only() != 0 || ds_terminus_runtime_ready() != 0 {
+                // Keep the carrier active across background for Terminus runtime
+                // targets so foreground resume is instant and RemoteCall can be
+                // rebuilt over the existing carrier without a 35s bulk socket
+                // setup. Overlays/RemoteCall are still destroyed above.
+                print("[lifecycle] suspendForBackground: Terminus/MTE runtime active; keeping socket carrier active for fast resume")
             } else {
                 ds_suspend_carrier()
             }
@@ -600,15 +604,26 @@ final class laramgr: ObservableObject {
     private func resumeAfterBackground() {
         guard sceneIsActive, dsready, !backgroundSuspendInFlight, !lifecycleTeardownInFlight else { return }
         let generation = lifecycleGeneration
+        let resumeStart = CFAbsoluteTimeGetCurrent()
         let started = sceneResume.start(on: cleanupQueue, operation: { ds_resume_carrier() }) { [weak self] result in
             guard let self, self.lifecycleGeneration == generation, self.sceneIsActive,
                   self.dsready, !self.lifecycleTeardownInFlight, !self.backgroundSuspendInFlight else { return }
             self.objectWillChange.send()
-            print("[lifecycle] resumeAfterBackground carrier=\(result) hadRc=\(self.wasRcReadyBeforeLifecycle)")
+            let resumeMs = (CFAbsoluteTimeGetCurrent() - resumeStart) * 1000.0
+            print(String(format: "[lifecycle] resumeAfterBackground carrier=%d hadRc=%d resume_ms=%.1f", result, self.wasRcReadyBeforeLifecycle ? 1 : 0, resumeMs))
+            fflush(stdout)
             guard result == 0 else {
-                self.wasRcReadyBeforeLifecycle = false
-                self.rcLastError = "Background resume failed (\(result)). Check the log before retrying."
-                self.logmsg("lifecycle foreground: resume failed (\(result))")
+                // Keep wasRcReadyBeforeLifecycle so the next foreground event /
+                // retry still rebuilds RemoteCall instead of dropping it until
+                // respring/reboot.
+                self.rcLastError = "Background resume failed (\(result)); retrying."
+                self.logmsg("lifecycle foreground: resume failed (\(result)); scheduling retry")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, self.sceneIsActive, self.dsready,
+                          !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
+                    self.sceneResume.grantResume()
+                    self.resumeAfterBackground()
+                }
                 return
             }
             if self.wasRcReadyBeforeLifecycle {
@@ -635,7 +650,10 @@ final class laramgr: ObservableObject {
             // A quarantined broken session cannot be reused on the same
             // SpringBoard process; a respring clears the quarantine.
             if let error = self.rcLastError, error.contains("respring before reinitializing") {
-                return
+                // A background/home suspend can quarantine the stale session;
+                // clear the quarantine gate and retry a clean rebuild.
+                rc_term_quarantine_clear_all()
+                self.logmsg("lifecycle foreground: cleared stale RemoteCall quarantine; retrying")
             }
             guard attempts > 1, self.sceneIsActive, self.dsready, !self.backgroundSuspendInFlight else { return }
             self.logmsg("lifecycle foreground: RemoteCall init failed; cleaning stale state and retrying")
@@ -704,8 +722,33 @@ final class laramgr: ObservableObject {
                     logmsg("lifecycle foreground: preserving exploit and RemoteCall")
                 }
             } else {
-                if !ds_carrier_active() { sceneResume.grantResume() }
-                resumeAfterBackground()
+                // Fast foreground resume: ds_resume_carrier switches to the
+                // already-initialized Terminus ANE-direct runtime (or reopens
+                // the socket carrier) without ds_run/proc-walk. Run it directly
+                // on main (sub-ms) instead of queueing behind cleanup work.
+                sceneResume.invalidate(suspended: false)
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let rr = ds_resume_carrier()
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                print(String(format: "[lifecycle] fast resume carrier=%d hadRc=%d resume_ms=%.1f", rr, wasRcReadyBeforeLifecycle ? 1 : 0, ms))
+                fflush(stdout)
+                if rr == 0 {
+                    if wasRcReadyBeforeLifecycle {
+                        wasRcReadyBeforeLifecycle = false
+                        logmsg("lifecycle foreground: fast resume ok; rebuilding RemoteCall")
+                        rcinitRecovering(process: "SpringBoard", migbypass: false)
+                    } else {
+                        logmsg("lifecycle foreground: fast resume ok; exploit preserved")
+                    }
+                } else {
+                    rcLastError = "Background resume failed (\(rr)); retrying."
+                    logmsg("lifecycle foreground: fast resume failed (\(rr)); scheduling retry")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, self.sceneIsActive, self.dsready,
+                              !self.backgroundSuspendInFlight, !self.lifecycleTeardownInFlight else { return }
+                        self.handleSceneBecameActive()
+                    }
+                }
             }
             return
         }
@@ -1226,6 +1269,7 @@ final class laramgr: ObservableObject {
         rcrunning = true
         rcLastError = nil
         let generation = lifecycleGeneration
+        let rcInitStart = CFAbsoluteTimeGetCurrent()
         logmsg("initializing remote call on \(process)...")
         
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
