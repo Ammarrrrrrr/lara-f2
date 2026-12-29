@@ -27,9 +27,122 @@
 #import "RemoteCall.h"
 #import "rc.h"
 
+#import <mach/mach.h>
+#import <mach/thread_act.h>
+
 // Swift bridges (lara/lara.swift) for remote lifecycle / RemoteCall recovery.
 extern int32_t lara_console_lifecycle_set(int32_t phase, int32_t force);
 extern int32_t lara_console_rc_reinit(void);
+
+#pragma mark - Main-thread watchdog / sampler
+//
+// iPadOS 27 finding: after a lock/unlock cycle the app can wedge with its main
+// queue no longer draining (queued DispatchQueue.main.async blocks never run),
+// which makes the whole UI look "failing" even though the process - and the
+// console's own thread - stay alive. Detect it and capture where main is stuck.
+
+static mach_port_t gTCMainThreadPort = MACH_PORT_NULL;
+static volatile int64_t gTCMainHeartbeatMs = 0;
+
+static int64_t TCMonotonicMs(void) {
+    return (int64_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL);
+}
+
+#define TC_WD_LOG_CAP 64
+static char gTCWDLog[TC_WD_LOG_CAP][224];
+static int gTCWDLogCount = 0;
+static NSObject *gTCWDLock = nil;
+
+static void TCWatchdogRecord(NSString *msg) {
+    if (gTCWDLock == nil) gTCWDLock = [NSObject new];
+    @synchronized (gTCWDLock) {
+        const char *c = msg.UTF8String ?: "";
+        snprintf(gTCWDLog[gTCWDLogCount % TC_WD_LOG_CAP], sizeof(gTCWDLog[0]), "%s", c);
+        gTCWDLogCount++;
+    }
+}
+
+static NSArray<NSString *> *TCWatchdogEntries(void) {
+    if (gTCWDLock == nil) gTCWDLock = [NSObject new];
+    NSMutableArray *out = [NSMutableArray array];
+    @synchronized (gTCWDLock) {
+        int total = gTCWDLogCount;
+        int start = total > TC_WD_LOG_CAP ? total - TC_WD_LOG_CAP : 0;
+        for (int i = start; i < total; i++) {
+            [out addObject:[NSString stringWithUTF8String:gTCWDLog[i % TC_WD_LOG_CAP]]];
+        }
+    }
+    return out;
+}
+
+static NSDictionary *TCSampleMainThread(void) {
+    int64_t last = gTCMainHeartbeatMs;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if (last > 0) out[@"main_stall_ms"] = @(TCMonotonicMs() - last);
+    if (gTCMainThreadPort == MACH_PORT_NULL) {
+        out[@"error"] = @"main thread port not captured";
+        return out;
+    }
+    arm_thread_state64_t st;
+    memset(&st, 0, sizeof(st));
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    kern_return_t kr = thread_get_state(gTCMainThreadPort, ARM_THREAD_STATE64,
+                                        (thread_state_t)&st, &count);
+    if (kr != KERN_SUCCESS) {
+        out[@"error"] = [NSString stringWithFormat:@"thread_get_state kr=%d", kr];
+        return out;
+    }
+    out[@"pc"] = [NSString stringWithFormat:@"0x%llx",
+                  (unsigned long long)arm_thread_state64_get_pc(st)];
+    out[@"lr"] = [NSString stringWithFormat:@"0x%llx",
+                  (unsigned long long)arm_thread_state64_get_lr(st)];
+    out[@"sp"] = [NSString stringWithFormat:@"0x%llx",
+                  (unsigned long long)arm_thread_state64_get_sp(st)];
+    out[@"fp"] = [NSString stringWithFormat:@"0x%llx",
+                  (unsigned long long)arm_thread_state64_get_fp(st)];
+    return out;
+}
+
+static void TCStartMainWatchdog(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gTCMainThreadPort = mach_thread_self();
+            gTCMainHeartbeatMs = TCMonotonicMs();
+        });
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                         dispatch_get_main_queue());
+        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                  (uint64_t)(0.25 * NSEC_PER_SEC),
+                                  (uint64_t)(0.10 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(timer, ^{
+            gTCMainHeartbeatMs = TCMonotonicMs();
+        });
+        dispatch_resume(timer);
+
+        [NSThread detachNewThreadWithBlock:^{
+            int64_t lastWarn = 0;
+            for (;;) {
+                [NSThread sleepForTimeInterval:1.0];
+                int64_t last = gTCMainHeartbeatMs;
+                if (last == 0) continue;
+                int64_t now = TCMonotonicMs();
+                int64_t stall = now - last;
+                if (stall >= 4000 && (now - lastWarn) >= 4000) {
+                    lastWarn = now;
+                    NSDictionary *s = TCSampleMainThread();
+                    NSString *line = [NSString stringWithFormat:
+                        @"main stalled %lldms pc=%@ lr=%@ sp=%@ fp=%@ err=%@",
+                        stall, s[@"pc"] ?: @"?", s[@"lr"] ?: @"?", s[@"sp"] ?: @"?",
+                        s[@"fp"] ?: @"?", s[@"error"] ?: @"-"];
+                    TCWatchdogRecord(line);
+                    fprintf(stderr, "[watchdog] %s\n", line.UTF8String);
+                    fflush(stderr);
+                }
+            }
+        }];
+    });
+}
 
 static NSString *TCHex(uint64_t value)
 {
@@ -160,6 +273,7 @@ static uint64_t TCPACIA(uint64_t value, uint64_t modifier)
 
     [self installLogCapture];
     [self registerBuiltinCommands];
+    TCStartMainWatchdog();
 
     [NSThread detachNewThreadSelector:@selector(connectionLoop)
                              toTarget:self
@@ -626,7 +740,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         return [JSValue valueWithObject:@{
-            @"console": @"lara-console-10",
+            @"console": @"lara-console-11",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -867,7 +981,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         reply(@{
-            @"console": @"lara-console-10",
+            @"console": @"lara-console-11",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -1222,6 +1336,38 @@ static NSDictionary *TCLaraStatus(void)
                   handler:^(NSDictionary *args, TCConsoleReply reply) {
         int32_t status = lara_console_rc_reinit();
         reply(@{@"scheduled": @(status == 0)}, nil);
+    }];
+
+    [self registerCommand:@"main.ping" summary:@"probe whether the main queue is draining"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        NSLock *lock = [NSLock new];
+        __block BOOL replied = NO;
+        void (^once)(NSDictionary *) = ^(NSDictionary *payload) {
+            [lock lock];
+            BOOL go = !replied;
+            if (go) replied = YES;
+            [lock unlock];
+            if (go) reply(payload, nil);
+        };
+        int64_t startMs = TCMonotonicMs();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            once(@{@"pong": @YES, @"latency_ms": @(TCMonotonicMs() - startMs)});
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            once(@{@"pong": @NO, @"note": @"main queue unresponsive",
+                   @"sample": TCSampleMainThread()});
+        });
+    }];
+
+    [self registerCommand:@"thread.main" summary:@"sample the app main thread (pc/lr/sp/fp)"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        reply(TCSampleMainThread(), nil);
+    }];
+
+    [self registerCommand:@"watchdog.log" summary:@"recent main-thread stall reports"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        reply(@{@"entries": TCWatchdogEntries()}, nil);
     }];
 }
 
