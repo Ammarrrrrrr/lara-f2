@@ -15,6 +15,8 @@ struct ContentView: View {
     
     @State private var showSettings: Bool = false
     @State private var fetchingProfile: Bool = false
+    @StateObject private var consoleModel = ConsoleModel()
+    @State private var showConsole: Bool = false
     
     init() {
         globallogger.capture()
@@ -40,6 +42,11 @@ struct ContentView: View {
                     }
                 }
                 Button(action: {
+                    showConsole.toggle()
+                }) {
+                    Image(systemName: "network")
+                }
+                Button(action: {
                     showSettings.toggle()
                 }) {
                     Image(systemName: "gear")
@@ -48,8 +55,12 @@ struct ContentView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView()
             }
+            .sheet(isPresented: $showConsole) {
+                DeveloperConsoleView(model: consoleModel)
+            }
         }
         .onAppear {
+            consoleModel.start()
             if !mgr.profileReady && !fetchingProfile {
                 fetchSignedProfile()
             }

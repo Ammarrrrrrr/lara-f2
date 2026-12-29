@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 
 #import "krw_bridge.h"
+#import "console/TCConsole.h"
 #import "offsets.h"
 #import "offsets_profile.h"
 #import "utils.h"
