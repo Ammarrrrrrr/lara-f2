@@ -19,10 +19,13 @@
 #import <time.h>
 #import <unistd.h>
 
+#import <dlfcn.h>
 #import "libkrw.h"
 #import "krw_bridge.h"
 #import "offsets.h"
 #import "offsets_profile.h"
+#import "RemoteCall.h"
+#import "rc.h"
 
 static NSString *TCHex(uint64_t value)
 {
@@ -55,6 +58,22 @@ static uint64_t TCParseU64(id value, uint64_t fallback)
     return fallback;
 }
 
+/// Does this process actually sign pointers? PACIA X16, X17 is a NOP when the
+/// process runs as plain arm64 (no PAC), which makes RemoteCall impossible.
+static uint64_t TCPACIA(uint64_t value, uint64_t modifier)
+{
+    uint64_t result = value;
+    __asm__ volatile(
+        "mov x16, %[value]\n"
+        "mov x17, %[modifier]\n"
+        ".long 0xdac10230\n"
+        "mov %[value], x16\n"
+        : [value] "+r"(result)
+        : [modifier] "r"(modifier)
+        : "x16", "x17");
+    return result;
+}
+
 @interface TCConsole ()
 {
     NSLock *_fdLock;
@@ -76,6 +95,7 @@ static uint64_t TCParseU64(id value, uint64_t fallback)
     NSMutableArray<NSString *> *_ring;
     JSContext *_jsContext;
     dispatch_queue_t _jsQueue;
+    RemoteCall *_rcSession;
 }
 - (JSContext *)jsContextLocked;
 - (id)sanitizeJS:(id)object;
@@ -602,7 +622,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         return [JSValue valueWithObject:@{
-            @"console": @"lara-console-4",
+            @"console": @"lara-console-5",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -843,7 +863,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         reply(@{
-            @"console": @"lara-console-4",
+            @"console": @"lara-console-5",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -1061,6 +1081,104 @@ static NSDictionary *TCLaraStatus(void)
             [strongSelf emitLog:[NSString stringWithFormat:@"defined command %@", name] level:@"JS"];
             reply(@{@"registered": name}, nil);
         });
+    }];
+
+    // --- PAC / RemoteCall diagnostics -------------------------------------
+
+    [self registerCommand:@"pac.diag" summary:@"loaded slice + PAC test + RemoteCall runtime"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        const struct mach_header_64 *header =
+            (const struct mach_header_64 *)_dyld_get_image_header(0);
+        uint64_t in = UINT64_C(0x401);
+        uint64_t signedValue = TCPACIA(in, UINT64_C(0x7481000000000000));
+        BOOL pacOk = ((signedValue & UINT64_C(0x7fffffffff)) == in) && signedValue != in;
+        reply(@{
+            @"cpuType": @(header ? header->cputype : 0),
+            @"cpuSubtype": @(header ? (header->cpusubtype & 0xff) : 0),
+            @"subtypeIsArm64e": @(((header ? header->cpusubtype : 0) & 0xff) == 2),
+            @"paciaIn": TCHex(in),
+            @"paciaOut": TCHex(signedValue),
+            @"pacOk": @(pacOk),
+            @"isLiveContainerRuntime": @([RemoteCall isLiveContainerRuntime]),
+            @"isLiveProcessRuntime": @([RemoteCall isLiveProcessRuntime]),
+            @"lastInitError": [RemoteCall lastInitError] ?: @"",
+        }, nil);
+    }];
+
+    [self registerCommand:@"rc.status" summary:@"RemoteCall session state"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        TCConsole *strongSelf = weakSelf;
+        if (strongSelf == nil) { reply(nil, TCErr(@"console gone")); return; }
+        RemoteCall *rc = strongSelf->_rcSession;
+        reply(@{
+            @"session": @(rc != nil),
+            @"pid": @(rc ? rc.pid : -1),
+            @"isBroken": @(rc ? rc.isBroken : YES),
+            @"isTargetAlive": @(rc ? rc.isTargetAlive : NO),
+            @"processName": rc.processName ?: @"",
+            @"taskAddr": rc ? TCHex(rc.taskAddr) : @"0x0",
+            @"lastError": rc.lastError ?: @"",
+            @"lastInitError": [RemoteCall lastInitError] ?: @"",
+        }, nil);
+    }];
+
+    [self registerCommand:@"rc.init" summary:@"{process} initialize RemoteCall and report"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        TCConsole *strongSelf = weakSelf;
+        if (strongSelf == nil) { reply(nil, TCErr(@"console gone")); return; }
+        NSString *process = args[@"process"];
+        if (![process isKindOfClass:NSString.class] || process.length == 0) process = @"SpringBoard";
+        [strongSelf emitLog:[NSString stringWithFormat:@"rc.init %@", process] level:@"RC"];
+        RemoteCall *rc = [[RemoteCall alloc] initWithProcess:process useMigFilterBypass:NO];
+        strongSelf->_rcSession = rc;
+        NSDictionary *out = @{
+            @"process": process,
+            @"pid": @(rc ? rc.pid : -1),
+            @"isBroken": @(rc ? rc.isBroken : YES),
+            @"isTargetAlive": @(rc ? rc.isTargetAlive : NO),
+            @"processName": rc.processName ?: @"",
+            @"taskAddr": rc ? TCHex(rc.taskAddr) : @"0x0",
+            @"lastError": rc.lastError ?: @"",
+            @"lastInitError": [RemoteCall lastInitError] ?: @"",
+        };
+        [strongSelf emitLog:[NSString stringWithFormat:@"rc.init result %@", out] level:@"RC"];
+        reply(out, nil);
+    }];
+
+    [self registerCommand:@"rc.call" summary:@"{name} call a symbol inside the remote process"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        TCConsole *strongSelf = weakSelf;
+        if (strongSelf == nil) { reply(nil, TCErr(@"console gone")); return; }
+        RemoteCall *rc = strongSelf->_rcSession;
+        if (rc == nil) { reply(nil, TCErr(@"no RemoteCall session; run rc.init first")); return; }
+        NSString *name = args[@"name"];
+        if (![name isKindOfClass:NSString.class] || name.length == 0) name = @"getpid";
+        void *symbol = dlsym(RTLD_DEFAULT, name.UTF8String);
+        if (symbol == NULL) {
+            reply(nil, TCErr([NSString stringWithFormat:@"no symbol %@", name]));
+            return;
+        }
+        char cName[128];
+        snprintf(cName, sizeof(cName), "%s", name.UTF8String);
+        uint64_t value = 0;
+        if ([rc respondsToSelector:
+                @selector(doRemoteCallStableWithTimeout:functionName:functionPointer:args:argCount:)]) {
+            value = [rc doRemoteCallStableWithTimeout:100
+                                         functionName:cName
+                                      functionPointer:symbol
+                                                 args:NULL
+                                             argCount:0];
+        }
+        reply(@{@"name": name, @"value": @(value), @"lastError": rc.lastError ?: @""}, nil);
+    }];
+
+    [self registerCommand:@"rc.destroy" summary:@"destroy the RemoteCall session"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        TCConsole *strongSelf = weakSelf;
+        RemoteCall *rc = strongSelf ? strongSelf->_rcSession : nil;
+        int status = rc ? [rc destroyRemoteCall] : 0;
+        if (strongSelf) strongSelf->_rcSession = nil;
+        reply(@{@"status": @(status)}, nil);
     }];
 }
 
