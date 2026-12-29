@@ -622,7 +622,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         return [JSValue valueWithObject:@{
-            @"console": @"lara-console-6",
+            @"console": @"lara-console-7",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -863,7 +863,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         reply(@{
-            @"console": @"lara-console-6",
+            @"console": @"lara-console-7",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
