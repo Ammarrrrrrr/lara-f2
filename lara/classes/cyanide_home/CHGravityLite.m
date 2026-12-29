@@ -558,15 +558,14 @@ static int gl_cleanup_gravity_overlays_in_window(uint64_t window, uint64_t uiVie
     uint64_t count = gl_array_count(subviews);
     if (count > 512) count = 512;
 
-    uint64_t selTag = r_sel("tag");
-    if (!selTag) return 0;
+    if (!r_sel("tag")) return 0;
 
     int removed = 0;
     for (uint64_t i = 0; i < count; i++) {
         uint64_t view = gl_array_object(subviews, i);
         if (!r_is_objc_ptr(view)) continue;
 
-        if (r_msg(view, selTag, 0, 0, 0, 0) != kGravityLiteOverlayTag) continue;
+        if (r_msg2_main(view, "tag", 0, 0, 0, 0) != kGravityLiteOverlayTag) continue;
 
         r_msg2_main(view, "removeFromSuperview", 0, 0, 0, 0);
         removed++;
@@ -898,6 +897,11 @@ static bool gl_large_item_rect(uint64_t view,
     return true;
 }
 
+// UI view traversal must stay on SpringBoard's main thread: calling UIKit
+// -subviews / -objectAtIndex: on the injected worker thread raced with
+// SpringBoard's own view hierarchy and faulted in -[UIView subviews]
+// (observed on iPadOS 27.0.1 while collecting large/widget-sized items).
+// Use main-thread RemoteCall messages and retain each returned array.
 static int gl_collect_large_item_views(uint64_t listView,
                                        uint64_t iconViewCls,
                                        uint64_t overlay,
@@ -910,28 +914,25 @@ static int gl_collect_large_item_views(uint64_t listView,
         return 0;
     }
 
-    uint64_t selSub = r_sel("subviews");
-    uint64_t selCnt = r_sel("count");
-    uint64_t selObj = r_sel("objectAtIndex:");
-    uint64_t selKind = r_sel("isKindOfClass:");
-    if (!selSub || !selCnt || !selObj || !selKind) return 0;
-
     enum { QMAX = 192 };
     uint64_t q[QMAX] = {0};
     uint8_t depth[QMAX] = {0};
     int head = 0, tail = 0;
 
-    uint64_t subs = r_msg(listView, selSub, 0, 0, 0, 0);
-    uint64_t count = r_is_objc_ptr(subs) ? r_msg(subs, selCnt, 0, 0, 0, 0) : 0;
+    uint64_t subs = r_msg2_main(listView, "subviews", 0, 0, 0, 0);
+    if (!r_is_objc_ptr(subs)) return 0;
+    r_msg2_main(subs, "retain", 0, 0, 0, 0);
+    uint64_t count = r_msg2_main(subs, "count", 0, 0, 0, 0);
     if (count > 96) count = 96;
     for (uint64_t i = 0; i < count && tail < QMAX; i++) {
-        uint64_t child = r_msg(subs, selObj, i, 0, 0, 0);
+        uint64_t child = r_msg2_main(subs, "objectAtIndex:", i, 0, 0, 0);
         if (r_is_objc_ptr(child)) {
             q[tail] = child;
             depth[tail] = 0;
             tail++;
         }
     }
+    r_msg2_main(subs, "release", 0, 0, 0, 0);
 
     int added = 0;
     while (head < tail && existing + added < cap) {
@@ -941,7 +942,7 @@ static int gl_collect_large_item_views(uint64_t listView,
         if (!r_is_objc_ptr(view) || gl_item_seen(items, existing + added, view)) continue;
 
         bool isIconView = r_is_objc_ptr(iconViewCls) &&
-                          (r_msg(view, selKind, iconViewCls, 0, 0, 0) & 0xff) != 0;
+                          (r_msg2_main(view, "isKindOfClass:", iconViewCls, 0, 0, 0) & 0xff) != 0;
         if (isIconView) continue;
 
         GL_CGRect rect;
@@ -951,16 +952,19 @@ static int gl_collect_large_item_views(uint64_t listView,
         }
 
         if (d >= 3) continue;
-        uint64_t childSubs = r_msg(view, selSub, 0, 0, 0, 0);
-        uint64_t childCount = r_is_objc_ptr(childSubs) ? r_msg(childSubs, selCnt, 0, 0, 0, 0) : 0;
+        uint64_t childSubs = r_msg2_main(view, "subviews", 0, 0, 0, 0);
+        if (!r_is_objc_ptr(childSubs)) continue;
+        r_msg2_main(childSubs, "retain", 0, 0, 0, 0);
+        uint64_t childCount = r_msg2_main(childSubs, "count", 0, 0, 0, 0);
         if (childCount > 64) childCount = 64;
         for (uint64_t i = 0; i < childCount && tail < QMAX; i++) {
-            uint64_t child = r_msg(childSubs, selObj, i, 0, 0, 0);
+            uint64_t child = r_msg2_main(childSubs, "objectAtIndex:", i, 0, 0, 0);
             if (!r_is_objc_ptr(child) || gl_item_seen(items, existing + added, child)) continue;
             q[tail] = child;
             depth[tail] = d + 1;
             tail++;
         }
+        r_msg2_main(childSubs, "release", 0, 0, 0, 0);
     }
 
     return added;

@@ -271,7 +271,12 @@ struct lara: App {
                                             if CommandLine.arguments.contains("-lifetestgravity"), let proc = mgr.sbProc {
                                                 DispatchQueue.global(qos: .userInitiated).async {
                                                     ch_remote_set_session(proc)
+                                                    print("[TRACE] gravity begin")
+                                                    fflush(stdout)
+                                                    ch_remote_set_trace_calls(1)
                                                     let ok = ch_gravity_apply_ex(false, true, 1.0, 0.25, 0.1, 0.0, 0.0, 0.5)
+                                                    ch_remote_set_trace_calls(0)
+                                                    print("[TRACE] gravity end ok=\(ok ? 1 : 0)")
                                                     print("[lifetest] gravity apply=\(ok ? 1 : 0)")
                                                     fflush(stdout)
                                                     sleep(1)

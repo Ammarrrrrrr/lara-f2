@@ -83,6 +83,7 @@ void ch_remote_quiesce(bool on);
 void ch_remote_clear_quiesced(void);
 bool ch_remote_is_quiesced(void);
 void ch_remote_set_debug_calls(int on);
+void ch_remote_set_trace_calls(int on);
 #endif
 
 // Log sink: prints to stdout and forwards to a Swift-installed callback so the

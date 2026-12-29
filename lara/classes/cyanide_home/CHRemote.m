@@ -34,15 +34,27 @@ void ch_remote_set_debug_calls(int on) {
     gCHDebugBudget = on ? 300 : 0;
 }
 
-static void ch_debug_call(const char *kind, const char *selName, uint64_t obj, uint64_t a0) {
+void ch_remote_set_trace_calls(int on) {
+    gCHDebugCalls = on ? 1 : 0;
+    gCHDebugBudget = on ? 50000 : 0;
+}
+
+static void ch_debug_call_args(const char *kind, const char *selName, uint64_t obj,
+                               uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     if (!gCHDebugCalls || gCHDebugBudget <= 0) return;
     gCHDebugBudget--;
-    char buf[220];
-    snprintf(buf, sizeof(buf), "[RC] %s %s obj=0x%llx a0=0x%llx (%d left)\n",
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             "[RC] %s %s obj=0x%llx a0=0x%llx a1=0x%llx a2=0x%llx a3=0x%llx (%d left)\n",
              kind, selName ? selName : "?", (unsigned long long)obj,
-             (unsigned long long)a0, gCHDebugBudget);
+             (unsigned long long)a0, (unsigned long long)a1,
+             (unsigned long long)a2, (unsigned long long)a3, gCHDebugBudget);
     fputs(buf, stdout);
     fflush(stdout);
+}
+
+static void ch_debug_call(const char *kind, const char *selName, uint64_t obj, uint64_t a0) {
+    ch_debug_call_args(kind, selName, obj, a0, 0, 0, 0);
 }
 
 void ch_set_log_callback(void (*cb)(const char *message)) {
@@ -663,10 +675,37 @@ uint64_t r_class(const char *name)
     return c;
 }
 
+static const char *r_sel_local_name(uint64_t sel, char *buf, size_t bufLen)
+{
+    if (!sel) return "?";
+    const char *found = NULL;
+    pthread_mutex_lock(&gObjCCacheLock);
+    for (int i = 0; i < R_OBJC_CACHE_CAP; i++) {
+        if (gSelCache[i].value == sel && gSelCache[i].name[0]) {
+            found = gSelCache[i].name;
+            break;
+        }
+    }
+    if (found) {
+        strncpy(buf, found, bufLen - 1);
+        buf[bufLen - 1] = '\0';
+        pthread_mutex_unlock(&gObjCCacheLock);
+        return buf;
+    }
+    pthread_mutex_unlock(&gObjCCacheLock);
+    snprintf(buf, bufLen, "sel@0x%llx", (unsigned long long)sel);
+    return buf;
+}
+
 uint64_t r_msg(uint64_t obj, uint64_t sel,
                uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     if (!obj || !sel) { t_r_last_ok = false; return 0; }
+    if (gCHDebugCalls && gCHDebugBudget > 0) {
+        char nameBuf[96];
+        ch_debug_call_args("msg", r_sel_local_name(sel, nameBuf, sizeof(nameBuf)),
+                           obj, a0, a1, a2, a3);
+    }
     return r_call_stable(R_TIMEOUT, "objc_msgSend",
                          obj, sel, a0, a1, a2, a3, 0, 0);
 }
@@ -1311,6 +1350,7 @@ bool r_msg2_main_struct_ret(uint64_t obj, const char *selName,
 {
     t_r_main_ok = false;
     if (!r_is_objc_ptr(obj) || !selName || !outBuf || outSize == 0) return false;
+    ch_debug_call("struct_ret", selName, obj, outSize);
     uint64_t sel = r_sel(selName);
     if (!sel) return false;
     r_settle_for(selName);
@@ -1508,6 +1548,7 @@ bool r_responds(uint64_t obj, const char *selName)
 bool r_responds_main(uint64_t obj, const char *selName)
 {
     if (!r_is_objc_ptr(obj)) return false;
+    ch_debug_call("responds_main", selName, obj, 0);
     uint64_t sel = r_sel(selName);
     if (!sel) return false;
     uint64_t respondsSel = r_sel("respondsToSelector:");
