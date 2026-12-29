@@ -27,6 +27,10 @@
 #import "RemoteCall.h"
 #import "rc.h"
 
+// Swift bridges (lara/lara.swift) for remote lifecycle / RemoteCall recovery.
+extern int32_t lara_console_lifecycle_set(int32_t phase, int32_t force);
+extern int32_t lara_console_rc_reinit(void);
+
 static NSString *TCHex(uint64_t value)
 {
     return [NSString stringWithFormat:@"0x%llx", (unsigned long long)value];
@@ -622,7 +626,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         return [JSValue valueWithObject:@{
-            @"console": @"lara-console-8",
+            @"console": @"lara-console-9",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -863,7 +867,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         reply(@{
-            @"console": @"lara-console-8",
+            @"console": @"lara-console-9",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -1204,6 +1208,20 @@ static NSDictionary *TCLaraStatus(void)
         int status = rc ? [rc destroyRemoteCall] : 0;
         if (strongSelf) strongSelf->_rcSession = nil;
         reply(@{@"status": @(status)}, nil);
+    }];
+
+    [self registerCommand:@"lifecycle.set" summary:@"{phase:0|1|2,force?} drive the app lifecycle handlers (0=inactive 1=background 2=active)"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        int32_t phase = (int32_t)[args[@"phase"] intValue];
+        int32_t force = (int32_t)[args[@"force"] intValue];
+        int32_t status = lara_console_lifecycle_set(phase, force);
+        reply(@{@"phase": @(phase), @"force": @(force), @"scheduled": @(status == 0)}, nil);
+    }];
+
+    [self registerCommand:@"rc.uiinit" summary:@"reinitialize RemoteCall through the app lifecycle recovery path"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        int32_t status = lara_console_rc_reinit();
+        reply(@{@"scheduled": @(status == 0)}, nil);
     }];
 }
 
