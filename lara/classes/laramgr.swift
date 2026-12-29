@@ -585,11 +585,12 @@ final class laramgr: ObservableObject {
             // released after carrier setup, so a closed carrier could not be
             // recreated on foreground; keep it active there.
             if ds_mte_carrier_only() != 0 || ds_terminus_runtime_ready() != 0 {
-                // Keep the carrier active across background for Terminus runtime
-                // targets so foreground resume is instant and RemoteCall can be
-                // rebuilt over the existing carrier without a 35s bulk socket
-                // setup. Overlays/RemoteCall are still destroyed above.
-                print("[lifecycle] suspendForBackground: Terminus/MTE runtime active; keeping socket carrier active for fast resume")
+                // Keep the carrier active across background for Terminus and
+                // carrier-only (MTE/wide-VA) targets so foreground resume is
+                // instant and RemoteCall can be rebuilt over the existing
+                // carrier without a 35s bulk socket setup. Overlays/RemoteCall
+                // are still destroyed above.
+                print("[lifecycle] suspendForBackground: Terminus/carrier-only runtime active; keeping socket carrier active for fast resume")
             } else {
                 ds_suspend_carrier()
             }
