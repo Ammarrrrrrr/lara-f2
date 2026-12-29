@@ -622,7 +622,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         return [JSValue valueWithObject:@{
-            @"console": @"lara-console-5",
+            @"console": @"lara-console-6",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -863,7 +863,7 @@ static NSDictionary *TCLaraStatus(void)
         TCConsole *tc = weakSelf;
         UIDevice *device = UIDevice.currentDevice;
         reply(@{
-            @"console": @"lara-console-5",
+            @"console": @"lara-console-6",
             @"bundleId": NSBundle.mainBundle.bundleIdentifier ?: @"",
             @"appVersion": [tc appVersion] ?: @"",
             @"deviceModel": device.model ?: @"",
@@ -987,6 +987,31 @@ static NSDictionary *TCLaraStatus(void)
         NSMutableDictionary *out = [TCLaraStatus() mutableCopy];
         out[@"resume"] = @(status);
         reply(out, nil);
+    }];
+
+    [self registerCommand:@"krw.ctx" summary:@"dump the KRW context (proc/task/map/pmap)"
+                  handler:^(NSDictionary *args, TCConsoleReply reply) {
+        const krw_ctx_t *c = krw_ctx();
+        if (c == NULL) { reply(nil, TCErr(@"no KRW context")); return; }
+        reply(@{
+            @"ready": @(c->ready),
+            @"slide": TCHex(c->slide),
+            @"kernelBase": TCHex(c->kernel_base),
+            @"task": TCHex(c->task),
+            @"proc": TCHex(c->proc),
+            @"procRO": TCHex(c->proc_ro),
+            @"ucred": TCHex(c->ucred),
+            @"vmMap": TCHex(c->vm_map),
+            @"pmap": TCHex(c->pmap),
+            @"kernelPmap": TCHex(c->kernel_pmap),
+            @"kp_tte": TCHex(c->kp_tte),
+            @"kp_ttep": TCHex(c->kp_ttep),
+            @"kp_delta": TCHex(c->kp_delta),
+            @"pa_proc_ro": TCHex(c->pa_proc_ro),
+            @"pa_ucred": TCHex(c->pa_ucred),
+            @"aneMax": @(c->ane_max),
+            @"capMode": @(c->cap_mode),
+        }, nil);
     }];
 
     [self registerCommand:@"log.tail" summary:@"{lines} recent captured log lines"
